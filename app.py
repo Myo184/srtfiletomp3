@@ -1243,40 +1243,71 @@ if "delete_cache" in _params:
 # 11. CLOUDFLARE PUBLIC LINK
 # ==========================================
 
-def start_cloudflared(port):
-    subprocess.run(["pkill", "-f", "cloudflared tunnel"], check=False)
-    if not os.path.exists("cloudflared"):
-        subprocess.run(
-            [
-                "wget", "-q", "-O", "cloudflared",
-                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-            ],
-            check=True,
-        )
-        os.chmod("cloudflared", 0o755)
-
-    p = subprocess.Popen(
+def _download_cloudflared():
+    if os.path.exists("cloudflared") and os.path.getsize("cloudflared") > 1_000_000:
+        return
+    if os.path.exists("cloudflared"):
+        os.remove("cloudflared")
+    subprocess.run(
         [
-            "./cloudflared", "tunnel", "--no-autoupdate",
-            "--url", f"http://127.0.0.1:{port}",
+            "wget", "-q", "-O", "cloudflared",
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
         ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
+        check=True,
     )
+    os.chmod("cloudflared", 0o755)
 
-    url = None
-    for line in p.stdout:
-        m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
-        if m:
-            url = m.group(0)
-            break
 
-    threading.Thread(
-        target=lambda: [None for _ in p.stdout],
-        daemon=True,
-    ).start()
-    return url
+def start_cloudflared(port, timeout=60, retries=3):
+    """Cloudflare quick-tunnel link ထုတ်ပေးသည်။ မရရင် အကြိမ်ကြိမ် ပြန်စမ်းမည်။"""
+    subprocess.run(["pkill", "-f", "cloudflared tunnel"], check=False)
+    _download_cloudflared()
+
+    for attempt in range(1, retries + 1):
+        p = subprocess.Popen(
+            [
+                "./cloudflared", "tunnel", "--no-autoupdate",
+                "--protocol", "http2",
+                "--url", f"http://127.0.0.1:{port}",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+
+        found = {"url": None, "ready": False}
+
+        def _reader(proc=p, box=found):
+            for line in proc.stdout:
+                m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line)
+                if m and not box["url"]:
+                    box["url"] = m.group(0)
+                if "Registered tunnel connection" in line:
+                    box["ready"] = True
+
+        threading.Thread(target=_reader, daemon=True).start()
+
+        t0 = time.time()
+        # link ထွက်ပြီး tunnel အဆင်သင့် ဖြစ်သည်အထိ စောင့်မည်
+        while time.time() - t0 < timeout:
+            if found["url"] and found["ready"]:
+                return found["url"]
+            if p.poll() is not None:
+                break
+            time.sleep(0.5)
+
+        if found["url"]:  # ready မပြောပေမဲ့ link ရပြီဆိုရင် ပြန်ပေးမည်
+            return found["url"]
+
+        print(f"Cloudflare ကြိုးစားမှု {attempt}/{retries} မအောင်မြင်ပါ၊ ပြန်စမ်းနေသည်...")
+        try:
+            p.kill()
+        except Exception:
+            pass
+        time.sleep(2)
+
+    return None
 
 
 # ==========================================
@@ -1558,19 +1589,48 @@ with gr.Blocks(**blocks_kwargs) as demo:
 # ==========================================
 
 _res = demo.queue().launch(**launch_kwargs)
-gradio_url = _res[2] if isinstance(_res, tuple) and len(_res) > 2 else None
 
+# Gradio share link (gradio.live)
+gradio_url = None
+if isinstance(_res, tuple) and len(_res) > 2:
+    gradio_url = _res[2]
+if not gradio_url:
+    gradio_url = getattr(demo, "share_url", None)
+
+# Cloudflare link (trycloudflare.com)
 try:
     cf_url = start_cloudflared(PORT)
 except Exception as ex:
     cf_url = None
     print("Cloudflare error:", ex)
 
-print("\n" + "=" * 56)
+print("\n" + "=" * 60)
 print("🔗 Athan Studio LINK နှစ်ခု (ကြိုက်ရာဖွင့်သုံးနိုင်ပါသည်)")
-print("=" * 56)
+print("=" * 60)
 print("1) Gradio     :", gradio_url or "❌ မထွက်ပါ")
 print("2) Cloudflare :", cf_url or "❌ မထွက်ပါ")
-print("=" * 56 + "\n")
+print("=" * 60 + "\n")
+
+# Colab မှာ နှိပ်လို့ရတဲ့ link ပုံစံနဲ့ပါ ပြပေးမည်
+try:
+    from IPython.display import HTML, display
+
+    def _row(name, url):
+        if url:
+            return (
+                f"<div style='margin:6px 0'><b>{name}:</b> "
+                f"<a href='{url}' target='_blank' style='font-size:16px'>{url}</a></div>"
+            )
+        return f"<div style='margin:6px 0'><b>{name}:</b> ❌ မထွက်ပါ</div>"
+
+    display(HTML(
+        "<div style='padding:12px;border:1px solid #888;border-radius:10px'>"
+        "<div style='font-size:18px;margin-bottom:6px'>🔗 Athan Studio Links</div>"
+        + _row("Gradio", gradio_url)
+        + _row("Cloudflare", cf_url)
+        + "</div>"
+    ))
+except Exception:
+    pass
 
 demo.block_thread()
